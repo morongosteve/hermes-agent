@@ -60,6 +60,8 @@ _HERMES_CORE_TOOLS = [
     "schedule_cronjob", "list_cronjobs", "remove_cronjob",
     # Cross-platform messaging (gated on gateway running via check_fn)
     "send_message",
+    # Text security: detect/strip hidden covert Unicode characters
+    "text_guard",
 ]
 
 
@@ -173,7 +175,13 @@ TOOLSETS = {
         "tools": ["clarify"],
         "includes": []
     },
-    
+
+    "text_guard": {
+        "description": "Detect, decode, and strip hidden covert Unicode characters in text (prompt-injection / text hygiene)",
+        "tools": ["text_guard"],
+        "includes": []
+    },
+
     "code_execution": {
         "description": "Run Python scripts that call tools programmatically (reduces LLM round trips)",
         "tools": ["execute_code"],

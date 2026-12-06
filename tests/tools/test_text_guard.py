@@ -6,15 +6,19 @@ literals, so the test source stays readable and copy-paste safe.
 
 import unicodedata
 
+import json
+
 from tools.text_guard import (
     Category,
     SanitizePolicy,
+    TEXT_GUARD_SCHEMA,
     classify_codepoint,
     decode_tag_chars,
     decode_variation_selectors,
     invisible_ratio,
     sanitize,
     scan,
+    text_guard_tool,
 )
 
 ZWSP = chr(0x200B)
@@ -180,3 +184,61 @@ class TestInvisibleRatio:
 
     def test_empty(self):
         assert invisible_ratio("") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Agent tool layer (registry handler + schema)
+# ---------------------------------------------------------------------------
+
+class TestAgentTool:
+    def test_schema_shape(self):
+        assert TEXT_GUARD_SCHEMA["name"] == "text_guard"
+        params = TEXT_GUARD_SCHEMA["parameters"]
+        assert params["required"] == ["text"]
+        assert set(params["properties"]["action"]["enum"]) == {"scan", "sanitize", "decode"}
+
+    def test_handler_always_returns_json_string(self):
+        out = text_guard_tool({"text": "clean"})
+        assert isinstance(out, str)
+        json.loads(out)  # parses
+
+    def test_scan_action_default(self):
+        r = json.loads(text_guard_tool({"text": f"safe{RLO}reversed"}))
+        assert r["action"] == "scan"
+        assert r["is_suspicious"] is True
+        assert r["risk_score"] >= 80
+
+    def test_scan_clean(self):
+        r = json.loads(text_guard_tool({"text": "ordinary", "action": "scan"}))
+        assert r["is_suspicious"] is False
+        assert r["risk_score"] == 0
+
+    def test_decode_action(self):
+        r = json.loads(text_guard_tool({"text": "ok" + _tag("payload"), "action": "decode"}))
+        assert r["tag_chars"] == "payload"
+
+    def test_sanitize_action(self):
+        r = json.loads(text_guard_tool({"text": f"he{ZWSP}llo", "action": "sanitize"}))
+        assert r["clean_text"] == "hello"
+        assert r["removed_count"] == 1
+        assert r["original_scan"]["is_suspicious"] is True
+
+    def test_sanitize_strip_variation_selectors_flag(self):
+        text = "❤" + chr(0xFE0F)
+        kept = json.loads(text_guard_tool({"text": text, "action": "sanitize"}))
+        assert chr(0xFE0F) in kept["clean_text"]
+        stripped = json.loads(text_guard_tool(
+            {"text": text, "action": "sanitize", "strip_variation_selectors": True}))
+        assert chr(0xFE0F) not in stripped["clean_text"]
+
+    def test_bad_text_arg(self):
+        assert "error" in json.loads(text_guard_tool({"text": 123}))
+
+    def test_unknown_action(self):
+        assert "error" in json.loads(text_guard_tool({"text": "x", "action": "bogus"}))
+
+    def test_findings_are_capped(self):
+        r = json.loads(text_guard_tool({"text": ZWSP * 200}))
+        assert len(r["findings"]) <= 50
+        assert r["findings_truncated"] is True
+        assert r["counts_by_category"]["zero_width"] == 200  # counts reflect full set
