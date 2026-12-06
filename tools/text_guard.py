@@ -32,6 +32,7 @@ Pure stdlib (``unicodedata``); no third-party dependencies.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -345,4 +346,142 @@ __all__ = [
     "Category", "Finding", "ScanReport", "SanitizePolicy",
     "classify_codepoint", "scan", "sanitize",
     "decode_tag_chars", "decode_variation_selectors", "invisible_ratio",
+    "text_guard_tool",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Agent tool layer (registry handler + schema)
+# ---------------------------------------------------------------------------
+
+# Cap how many individual findings we return so a heavily-laced input can't
+# produce an enormous tool response; the counts/summary always reflect the full
+# set.
+_MAX_REPORTED_FINDINGS = 50
+
+
+def _report_to_dict(report: "ScanReport") -> dict:
+    return {
+        "is_suspicious": report.is_suspicious,
+        "risk_score": report.risk_score,
+        "counts_by_category": report.counts_by_category(),
+        "normalization_changes": report.normalization_changes,
+        "decoded_payloads": report.decoded_payloads,
+        "findings": [
+            {
+                "index": f.index,
+                "codepoint": f"U+{f.codepoint:04X}",
+                "name": f.char_name,
+                "category": f.category.value,
+                "severity": f.severity,
+            }
+            for f in report.findings[:_MAX_REPORTED_FINDINGS]
+        ],
+        "findings_truncated": len(report.findings) > _MAX_REPORTED_FINDINGS,
+        "summary": report.summary(),
+    }
+
+
+def text_guard_tool(args: dict, **_kwargs) -> str:
+    """Registry handler for the ``text_guard`` agent tool. Returns a JSON string.
+
+    Actions:
+      * ``scan``     — report hidden/covert characters + risk score (default).
+      * ``sanitize`` — return cleaned text plus the scan of the original.
+      * ``decode``   — recover payloads carried by tag-char / variation-selector
+                       channels (forensics).
+    """
+    text = args.get("text")
+    if not isinstance(text, str):
+        return json.dumps({"error": "text_guard requires a string 'text' argument"})
+    action = (args.get("action") or "scan").lower()
+
+    if action == "scan":
+        return json.dumps(
+            {"action": "scan", **_report_to_dict(scan(text))}, ensure_ascii=False
+        )
+
+    if action == "sanitize":
+        policy = SanitizePolicy(
+            strip_variation_selectors=bool(args.get("strip_variation_selectors", False))
+        )
+        clean, report = sanitize(text, policy)
+        return json.dumps(
+            {
+                "action": "sanitize",
+                "clean_text": clean,
+                "removed_count": len(text) - len(clean),
+                "original_scan": _report_to_dict(report),
+            },
+            ensure_ascii=False,
+        )
+
+    if action == "decode":
+        return json.dumps(
+            {
+                "action": "decode",
+                "tag_chars": decode_tag_chars(text),
+                "variation_selectors": decode_variation_selectors(text),
+            },
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {"error": f"Unknown action '{action}'. Use scan, sanitize, or decode."}
+    )
+
+
+TEXT_GUARD_SCHEMA = {
+    "name": "text_guard",
+    "description": (
+        "Detect, decode, and strip hidden or covert Unicode characters in text: "
+        "invisible/zero-width characters, C1 controls, bidirectional overrides "
+        "(Trojan Source), Private Use Area glyphs, tag-character smuggling, and "
+        "variation-selector carriers. Use it to check untrusted text (pasted "
+        "content, tool output, file contents) for invisible prompt-injection "
+        "payloads before acting on it, to recover what a covert channel was "
+        "carrying, or to sanitize text so a human and the model see the same "
+        "thing. Safe and read-only except 'sanitize', which returns a cleaned copy."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The text to inspect.",
+            },
+            "action": {
+                "type": "string",
+                "enum": ["scan", "sanitize", "decode"],
+                "description": (
+                    "scan: report hidden characters + a 0-100 risk score "
+                    "(default). sanitize: return a cleaned copy of the text. "
+                    "decode: recover payloads from tag-char / variation-selector "
+                    "channels."
+                ),
+            },
+            "strip_variation_selectors": {
+                "type": "boolean",
+                "description": (
+                    "For action=sanitize only. Also strip variation selectors "
+                    "(off by default, since they have legitimate emoji uses)."
+                ),
+            },
+        },
+        "required": ["text"],
+    },
+}
+
+
+try:
+    from tools.registry import registry
+
+    registry.register(
+        name="text_guard",
+        toolset="text_guard",
+        schema=TEXT_GUARD_SCHEMA,
+        handler=text_guard_tool,
+        description="Detect/decode/strip hidden covert Unicode characters in text.",
+    )
+except Exception:  # pragma: no cover - importable standalone without the registry
+    pass
